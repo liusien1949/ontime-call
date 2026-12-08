@@ -136,8 +136,17 @@ using System.Windows.Forms;
 public class MealStickyForm : Form {
     [DllImport("user32.dll")] static extern bool ReleaseCapture();
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, int w, int l);
+    [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int processId);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr handle);
     public void BeginDrag() { ReleaseCapture(); SendMessage(Handle, 0xA1, 2, 0); }
-    public MealStickyForm() { DoubleBuffered = true; FormBorderStyle = FormBorderStyle.None; }
+    public MealStickyForm() {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        DoubleBuffered = true;
+        FormBorderStyle = FormBorderStyle.None;
+    }
+    protected override CreateParams CreateParams {
+        get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x02000000; return cp; }
+    }
     protected override void OnPaintBackground(PaintEventArgs e) {
         if (ClientRectangle.Width <= 0 || ClientRectangle.Height <= 0) return;
         using (var brush = new LinearGradientBrush(ClientRectangle, Color.FromArgb(255, 240, 180), Color.FromArgb(223, 203, 255), 35f)) {
@@ -160,6 +169,103 @@ public class MealStickyForm : Form {
         }
         base.WndProc(ref m);
     }
+}
+public class StickyCloudButton : Control {
+    public bool Pinned { get; set; }
+    public StickyCloudButton() { SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true); BackColor = Color.Transparent; Cursor = Cursors.Hand; }
+    protected override void OnPaint(PaintEventArgs e) {
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        Color ink = Pinned ? Color.FromArgb(142, 75, 139) : Color.FromArgb(161, 138, 162);
+        if (Pinned) using (var halo = new SolidBrush(Color.FromArgb(100, 255, 245, 255))) e.Graphics.FillEllipse(halo, 1, 1, Width - 2, Height - 2);
+        using (var pen = new Pen(ink, 2f)) {
+            pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+            using (var path = new GraphicsPath()) {
+                path.AddBezier(7, 20, 2, 20, 2, 13, 8, 13);
+                path.AddBezier(8, 13, 8, 5, 19, 4, 21, 12);
+                path.AddBezier(21, 12, 28, 12, 28, 20, 22, 20);
+                path.AddLine(22, 20, 7, 20);
+                e.Graphics.DrawPath(pen, path);
+            }
+        }
+    }
+}
+public class StickyTaskViewport : Panel, IMessageFilter {
+    public readonly FlowLayoutPanel Content;
+    private readonly StickyScrollBar scrollBar;
+    private int contentHeight;
+    private int offset;
+    public int ContentHeight { get { return contentHeight; } set { contentHeight = Math.Max(0, value); UpdateLayout(); } }
+    public int ScrollOffset { get { return offset; } }
+    public int MaxOffset { get { return Math.Max(0, contentHeight - ClientSize.Height); } }
+    public bool ScrollBarShown { get { return scrollBar.Visible; } }
+    public StickyTaskViewport() {
+        SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        BackColor = Color.Transparent;
+        Content = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = false, BackColor = Color.Transparent, Margin = Padding.Empty };
+        scrollBar = new StickyScrollBar(this);
+        Controls.Add(Content);
+        Controls.Add(scrollBar);
+        Application.AddMessageFilter(this);
+    }
+    protected override void Dispose(bool disposing) {
+        if (disposing) Application.RemoveMessageFilter(this);
+        base.Dispose(disposing);
+    }
+    protected override void OnResize(EventArgs e) { base.OnResize(e); if (Content != null) UpdateLayout(); }
+    public void ScrollTo(int value) { offset = Math.Max(0, Math.Min(MaxOffset, value)); Content.Top = -offset; scrollBar.Invalidate(); }
+    private void UpdateLayout() {
+        if (Content == null || scrollBar == null) return;
+        offset = Math.Max(0, Math.Min(MaxOffset, offset));
+        Content.SetBounds(0, -offset, Math.Max(1, ClientSize.Width - 14), Math.Max(ClientSize.Height, contentHeight));
+        scrollBar.SetBounds(Math.Max(0, ClientSize.Width - 9), 0, 9, ClientSize.Height);
+        scrollBar.Visible = MaxOffset > 0;
+        scrollBar.BringToFront();
+        scrollBar.Invalidate();
+    }
+    public bool PreFilterMessage(ref Message m) {
+        if (m.Msg == 0x20A && IsHandleCreated && Visible && ClientRectangle.Contains(PointToClient(Cursor.Position))) {
+            int delta = unchecked((short)(((long)m.WParam >> 16) & 0xffff));
+            if (MaxOffset > 0 && delta != 0) { ScrollTo(offset - Math.Sign(delta) * 48); return true; }
+        }
+        return false;
+    }
+}
+public class StickyScrollBar : Control {
+    private readonly StickyTaskViewport viewport;
+    private bool dragging;
+    private int dragY, dragOffset;
+    public StickyScrollBar(StickyTaskViewport owner) {
+        viewport = owner;
+        SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+        BackColor = Color.Transparent;
+        Cursor = Cursors.Hand;
+    }
+    private int ThumbHeight { get { return Math.Min(Height, Math.Max(24, (int)((long)Height * Height / Math.Max(1, viewport.ContentHeight)))); } }
+    private int ThumbY { get { return viewport.MaxOffset == 0 ? 0 : (int)((long)(Height - ThumbHeight) * viewport.ScrollOffset / viewport.MaxOffset); } }
+    protected override void OnPaint(PaintEventArgs e) {
+        base.OnPaint(e);
+        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        if (Height <= 0 || Width <= 0) return;
+        using (var track = new SolidBrush(Color.FromArgb(90, 241, 221, 242))) e.Graphics.FillRectangle(track, 3, 0, 3, Height);
+        using (var thumb = new SolidBrush(Color.FromArgb(190, 163, 119, 171))) {
+            int y = ThumbY, h = ThumbHeight;
+            e.Graphics.FillRectangle(thumb, 2, y + 3, 5, Math.Max(1, h - 6));
+            e.Graphics.FillEllipse(thumb, 2, y, 5, 6);
+            e.Graphics.FillEllipse(thumb, 2, y + h - 6, 5, 6);
+        }
+    }
+    protected override void OnMouseDown(MouseEventArgs e) {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left) return;
+        if (e.Y < ThumbY || e.Y >= ThumbY + ThumbHeight) { viewport.ScrollTo(viewport.ScrollOffset + (e.Y < ThumbY ? -viewport.Height : viewport.Height)); return; }
+        dragging = true; dragY = e.Y; dragOffset = viewport.ScrollOffset; Capture = true;
+    }
+    protected override void OnMouseMove(MouseEventArgs e) {
+        base.OnMouseMove(e);
+        if (dragging && Height > ThumbHeight) viewport.ScrollTo(dragOffset + (int)((long)(e.Y - dragY) * viewport.MaxOffset / (Height - ThumbHeight)));
+    }
+    protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); dragging = false; Capture = false; }
+    protected override void OnMouseCaptureChanged(EventArgs e) { base.OnMouseCaptureChanged(e); if (!Capture) dragging = false; }
 }
 '@
 }
@@ -184,8 +290,7 @@ $script:LegacyShowRequestPath = Join-Path $script:BaseDir 'meal-reminder.show'
 $script:Config = $null
 $script:MainForm = $null
 $script:StickyForm = $null
-$script:StickyReminderLabel = $null
-$script:StickySaveTimer = $null
+$script:StickyTrayItem = $null
 $script:TrayIcon = $null
 $script:TrayPauseTodayItem = $null
 $script:TrayNextReminderItem = $null
@@ -1380,6 +1485,20 @@ public class CodexMenuColorTable : ProfessionalColorTable {
 '@
 }
 
+function Update-AppMenuWidths {
+    param([System.Windows.Forms.ContextMenuStrip]$Menu)
+    $width = 170
+    foreach ($item in $Menu.Items) {
+        if ($item -is [System.Windows.Forms.ToolStripMenuItem]) {
+            $measured = [System.Windows.Forms.TextRenderer]::MeasureText($item.Text, $Menu.Font).Width
+            $width = [Math]::Max($width, $measured + 70)
+        }
+    }
+    foreach ($item in $Menu.Items) {
+        if ($item -is [System.Windows.Forms.ToolStripMenuItem]) { $item.Width = $width }
+    }
+}
+
 function Apply-AppMenuTheme {
     param([System.Windows.Forms.ContextMenuStrip]$Menu)
 
@@ -1400,7 +1519,7 @@ function Apply-AppMenuTheme {
     $Menu.RenderMode = [System.Windows.Forms.ToolStripRenderMode]::Professional
     $Menu.Renderer = New-Object System.Windows.Forms.ToolStripProfessionalRenderer((New-Object CodexMenuColorTable))
     $Menu.ShowImageMargin = $false
-    $Menu.ShowCheckMargin = $false
+    $Menu.ShowCheckMargin = ($Menu.Name -eq 'TrayMenu')
     $Menu.BackColor = $menuBack
     $Menu.ForeColor = $script:Colors.Text
     $Menu.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Regular)
@@ -1413,11 +1532,11 @@ function Apply-AppMenuTheme {
         if ($item -is [System.Windows.Forms.ToolStripMenuItem]) {
             $item.AutoSize = $false
             $item.Height = 34
-            $item.Width = if ($item.Name -eq 'NextReminder') { 280 } else { 142 }
             $item.Padding = New-Object System.Windows.Forms.Padding(14, 0, 14, 0)
             $item.DisplayStyle = [System.Windows.Forms.ToolStripItemDisplayStyle]::Text
         }
     }
+    Update-AppMenuWidths -Menu $Menu
 }
 
 function Apply-MainTheme {
@@ -1883,6 +2002,8 @@ function Get-DefaultConfig {
             StickyNote = [pscustomobject]@{
                 Enabled = $true
                 Text = ''
+                Items = @()
+                TopMost = $true
                 X = $null
                 Y = $null
                 Width = 300
@@ -2000,6 +2121,24 @@ function Merge-Config {
             $note = $Loaded.Preferences.StickyNote
             if ($note.PSObject.Properties.Name -contains 'Enabled') { $default.Preferences.StickyNote.Enabled = [bool]$note.Enabled }
             if ($note.PSObject.Properties.Name -contains 'Text') { $default.Preferences.StickyNote.Text = [string]$note.Text }
+            if ($note.PSObject.Properties.Name -contains 'TopMost') { $default.Preferences.StickyNote.TopMost = [bool]$note.TopMost }
+            if ($note.PSObject.Properties.Name -contains 'Items' -and $null -ne $note.Items) {
+                $items = @()
+                foreach ($item in @($note.Items)) {
+                    if ($null -eq $item -or -not ($item.PSObject.Properties.Name -contains 'Text')) { continue }
+                    $id = if ($item.PSObject.Properties.Name -contains 'Id' -and $item.Id) { [string]$item.Id } else { [guid]::NewGuid().ToString('N') }
+                    $priority = if ($item.PSObject.Properties.Name -contains 'Priority' -and $item.Priority -in @('High', 'Normal', 'Low')) { [string]$item.Priority } else { 'Normal' }
+                    $items += [pscustomobject]@{ Id = $id; Text = [string]$item.Text; Priority = $priority }
+                }
+                $default.Preferences.StickyNote.Items = $items
+            }
+            elseif (-not [string]::IsNullOrWhiteSpace([string]$default.Preferences.StickyNote.Text)) {
+                $items = @()
+                foreach ($line in ($default.Preferences.StickyNote.Text -split "`r?`n")) {
+                    if (-not [string]::IsNullOrWhiteSpace($line)) { $items += [pscustomobject]@{ Id = [guid]::NewGuid().ToString('N'); Text = $line.Trim(); Priority = 'Normal' } }
+                }
+                $default.Preferences.StickyNote.Items = $items
+            }
             foreach ($prop in 'X', 'Y') {
                 if ($note.PSObject.Properties.Name -contains $prop -and $null -ne $note.$prop) {
                     try { $default.Preferences.StickyNote.$prop = [int]$note.$prop } catch { }
@@ -2541,6 +2680,7 @@ function Get-SingleReminderCandidate {
 
 function Request-MainWindowShow {
     try {
+        [void][MealStickyForm]::AllowSetForegroundWindow(-1)
         Initialize-AppStorage
         Set-Content -LiteralPath $script:ShowRequestPath -Value ([datetime]::Now.ToString('o')) -Encoding UTF8
     }
@@ -2550,14 +2690,15 @@ function Request-MainWindowShow {
 }
 
 function Initialize-ShowRequestState {
-    if (Test-Path -LiteralPath $script:ShowRequestPath -PathType Leaf) {
-        try {
+    # A second launch may arrive before the first window finishes loading.
+    # Leave that request for the timer to process instead of treating it as already handled.
+    $script:LastShowRequest = ''
+    try {
+        $file = Get-Item -LiteralPath $script:ShowRequestPath -ErrorAction Stop
+        if ($file.LastWriteTimeUtc -lt [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()) {
             $script:LastShowRequest = (Get-Content -LiteralPath $script:ShowRequestPath -Raw -Encoding UTF8).Trim()
         }
-        catch {
-            $script:LastShowRequest = ''
-        }
-    }
+    } catch { }
 }
 
 function Check-MainWindowShowRequest {
@@ -5346,7 +5487,9 @@ function Show-MainWindow {
     if ($script:StickyForm -and -not $script:StickyForm.IsDisposed) { $script:StickyForm.Hide() }
     $script:MainForm.Show()
     Enable-WindowGlass -Form $script:MainForm
+    $script:MainForm.BringToFront()
     $script:MainForm.Activate()
+    [void][MealStickyForm]::SetForegroundWindow($script:MainForm.Handle)
 }
 
 function Get-NextDailyCandidateText {
@@ -5585,10 +5728,194 @@ function Show-SingleReminderDialog {
     }
 }
 
-function Update-StickyReminder {
-    if ($script:StickyReminderLabel -and -not $script:StickyReminderLabel.IsDisposed) {
-        $script:StickyReminderLabel.Text = Get-NextReminderInfo
+function Get-StickyItemOrder {
+    $items = @($script:Config.Preferences.StickyNote.Items)
+    foreach ($priority in 'High', 'Normal', 'Low') {
+        foreach ($item in $items) {
+            if ($null -ne $item -and $item.Priority -eq $priority) { $item }
+        }
     }
+}
+
+function Show-StickyItemDialog {
+    param([string]$ItemId = '')
+    $existing = $null
+    foreach ($item in @($script:Config.Preferences.StickyNote.Items)) {
+        if ($null -ne $item -and $item.Id -eq $ItemId) { $existing = $item; break }
+    }
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text = if ($existing) { '编辑事项' } else { '新增事项' }
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.MaximizeBox = $false
+    $dialog.MinimizeBox = $false
+    $dialog.ShowInTaskbar = $false
+    $dialog.TopMost = $true
+    $dialog.ClientSize = New-Object System.Drawing.Size(380, 246)
+    $dialog.BackColor = [System.Drawing.Color]::FromArgb(255, 247, 244)
+    $dialog.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
+    $label = New-Object System.Windows.Forms.Label
+    $label.Text = '事项内容'
+    $label.Location = New-Object System.Drawing.Point(18, 16)
+    $label.AutoSize = $true
+    $dialog.Controls.Add($label)
+    $inputBox = New-Object System.Windows.Forms.TextBox
+    $inputBox.Multiline = $true
+    $inputBox.ScrollBars = 'Vertical'
+    $inputBox.Location = New-Object System.Drawing.Point(20, 44)
+    $inputBox.Size = New-Object System.Drawing.Size(340, 94)
+    $inputBox.Text = if ($existing) { $existing.Text } else { '' }
+    $dialog.Controls.Add($inputBox)
+    $priorityLabel = New-Object System.Windows.Forms.Label
+    $priorityLabel.Text = '重要程度'
+    $priorityLabel.Location = New-Object System.Drawing.Point(18, 156)
+    $priorityLabel.AutoSize = $true
+    $dialog.Controls.Add($priorityLabel)
+    $priorityBox = New-Object System.Windows.Forms.ComboBox
+    $priorityBox.DropDownStyle = 'DropDownList'
+    $priorityBox.Location = New-Object System.Drawing.Point(105, 151)
+    $priorityBox.Size = New-Object System.Drawing.Size(150, 30)
+    [void]$priorityBox.Items.AddRange(@('重要', '普通', '不紧急'))
+    $priorityBox.SelectedIndex = if ($existing -and $existing.Priority -eq 'High') { 0 } elseif ($existing -and $existing.Priority -eq 'Low') { 2 } else { 1 }
+    $dialog.Controls.Add($priorityBox)
+    $save = New-Object System.Windows.Forms.Button
+    $save.Text = '保存'
+    $save.Location = New-Object System.Drawing.Point(276, 198)
+    $save.Size = New-Object System.Drawing.Size(84, 32)
+    $save.FlatStyle = 'Flat'
+    $save.FlatAppearance.BorderSize = 0
+    $save.BackColor = [System.Drawing.Color]::FromArgb(158, 104, 160)
+    $save.ForeColor = [System.Drawing.Color]::White
+    $save.Add_Click({
+        if ([string]::IsNullOrWhiteSpace($inputBox.Text)) {
+            [void][System.Windows.Forms.MessageBox]::Show($dialog, '请填写事项内容。', '便利贴')
+            return
+        }
+        $dialog.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $dialog.Close()
+    })
+    $dialog.Controls.Add($save)
+    if ($existing) {
+        $delete = New-Object System.Windows.Forms.Button
+        $delete.Text = '删除'
+        $delete.Location = New-Object System.Drawing.Point(20, 198)
+        $delete.Size = New-Object System.Drawing.Size(84, 32)
+        $delete.FlatStyle = 'Flat'
+        $delete.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(223, 184, 196)
+        $delete.BackColor = [System.Drawing.Color]::FromArgb(255, 241, 242)
+        $delete.ForeColor = [System.Drawing.Color]::FromArgb(152, 74, 94)
+        $delete.Add_Click({ $dialog.DialogResult = [System.Windows.Forms.DialogResult]::Abort; $dialog.Close() })
+        $dialog.Controls.Add($delete)
+    }
+    $result = $dialog.ShowDialog($script:StickyForm)
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+        $priority = @('High', 'Normal', 'Low')[$priorityBox.SelectedIndex]
+        if ($existing) {
+            $existing.Text = $inputBox.Text.Trim()
+            $existing.Priority = $priority
+        } else {
+            $script:Config.Preferences.StickyNote.Items = @($script:Config.Preferences.StickyNote.Items) + @([pscustomobject]@{ Id = [guid]::NewGuid().ToString('N'); Text = $inputBox.Text.Trim(); Priority = $priority })
+        }
+        Save-Config
+        Update-StickyList
+    } elseif ($result -eq [System.Windows.Forms.DialogResult]::Abort -and $existing) {
+        $script:Config.Preferences.StickyNote.Items = @($script:Config.Preferences.StickyNote.Items | Where-Object { $_.Id -ne $ItemId })
+        Save-Config
+        Update-StickyList
+    }
+    $dialog.Dispose()
+}
+
+function Update-StickyList {
+    if (-not $script:StickyForm -or $script:StickyForm.IsDisposed) { return }
+    $list = $script:StickyForm.Tag.List
+    $list.SuspendLayout()
+    try {
+        while ($list.Controls.Count -gt 0) { $c = $list.Controls[0]; $list.Controls.RemoveAt(0); $c.Dispose() }
+        $width = [Math]::Max(150, $script:StickyForm.Tag.Viewport.ClientSize.Width - 14)
+        $items = @(Get-StickyItemOrder)
+        if ($items.Count -eq 0) {
+            $empty = New-Object System.Windows.Forms.Label
+            $empty.Text = '点右上角 + 添加事项'
+            $empty.ForeColor = [System.Drawing.Color]::FromArgb(132, 105, 133)
+            $empty.BackColor = [System.Drawing.Color]::Transparent
+            $empty.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+            $empty.Size = New-Object System.Drawing.Size($width, 42)
+            $empty.TextAlign = 'MiddleCenter'
+            $list.Controls.Add($empty)
+        }
+        foreach ($item in $items) {
+            $card = New-Object System.Windows.Forms.Panel
+            $card.Width = $width
+            $card.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 7)
+            $card.BackColor = [System.Drawing.Color]::FromArgb(255, 250, 246)
+            $card.Cursor = [System.Windows.Forms.Cursors]::Hand
+            $card.Tag = $item.Id
+            $badge = New-Object System.Windows.Forms.Label
+            $badge.Text = switch ($item.Priority) { 'High' { '重要' } 'Low' { '不紧急' } default { '普通' } }
+            $badge.ForeColor = switch ($item.Priority) { 'High' { [System.Drawing.Color]::FromArgb(175, 75, 93) } 'Low' { [System.Drawing.Color]::FromArgb(88, 122, 151) } default { [System.Drawing.Color]::FromArgb(128, 92, 149) } }
+            $badge.BackColor = switch ($item.Priority) { 'High' { [System.Drawing.Color]::FromArgb(255, 226, 229) } 'Low' { [System.Drawing.Color]::FromArgb(224, 238, 249) } default { [System.Drawing.Color]::FromArgb(237, 225, 247) } }
+            $badge.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
+            $badge.TextAlign = 'MiddleCenter'
+            $badge.Location = New-Object System.Drawing.Point(8, 9)
+            $badge.Size = New-Object System.Drawing.Size(54, 23)
+            $badge.Cursor = [System.Windows.Forms.Cursors]::Hand
+            $badge.Tag = $item.Id
+            $body = New-Object System.Windows.Forms.Label
+            $body.Name = 'StickyItemBody'
+            $body.Text = [string]$item.Text
+            $body.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+            $body.ForeColor = [System.Drawing.Color]::FromArgb(76, 58, 85)
+            $body.BackColor = [System.Drawing.Color]::Transparent
+            $body.Location = New-Object System.Drawing.Point(70, 10)
+            $bodyWidth = [Math]::Max(60, $width - 80)
+            $measure = [System.Windows.Forms.TextRenderer]::MeasureText($body.Text, $body.Font, (New-Object System.Drawing.Size($bodyWidth, 10000)), [System.Windows.Forms.TextFormatFlags]::WordBreak)
+            $body.Size = New-Object System.Drawing.Size($bodyWidth, [Math]::Max(23, $measure.Height))
+            $body.Cursor = [System.Windows.Forms.Cursors]::Hand
+            $body.Tag = $item.Id
+            $card.Height = [Math]::Max(42, $body.Height + 20)
+            $click = { param($sender, $e) Show-StickyItemDialog -ItemId ([string]$sender.Tag) }
+            $card.Add_Click($click); $badge.Add_Click($click); $body.Add_Click($click)
+            $card.Controls.Add($badge); $card.Controls.Add($body); $list.Controls.Add($card)
+        }
+        $height = 0
+        foreach ($control in $list.Controls) { $height += $control.Height + $control.Margin.Vertical }
+        if ($list.Controls.Count -gt 0) { $height -= $list.Controls[$list.Controls.Count - 1].Margin.Bottom }
+        $script:StickyForm.Tag.Viewport.ContentHeight = $height
+    } finally { $list.ResumeLayout() }
+}
+
+function Resize-StickyList {
+    if (-not $script:StickyForm -or $script:StickyForm.IsDisposed) { return }
+    $list = $script:StickyForm.Tag.List
+    $width = [Math]::Max(150, $script:StickyForm.Tag.Viewport.ClientSize.Width - 14)
+    $list.SuspendLayout()
+    try {
+        $height = 0
+        foreach ($control in $list.Controls) {
+            $control.Width = $width
+            if ($control -is [System.Windows.Forms.Panel]) {
+                $body = $control.Controls['StickyItemBody']
+                if ($body) {
+                    $bodyWidth = [Math]::Max(60, $width - 80)
+                    $measure = [System.Windows.Forms.TextRenderer]::MeasureText($body.Text, $body.Font, (New-Object System.Drawing.Size($bodyWidth, 10000)), [System.Windows.Forms.TextFormatFlags]::WordBreak)
+                    $body.Size = New-Object System.Drawing.Size($bodyWidth, [Math]::Max(23, $measure.Height))
+                    $control.Height = [Math]::Max(42, $body.Height + 20)
+                }
+            }
+            $height += $control.Height + $control.Margin.Vertical
+        }
+        if ($list.Controls.Count -gt 0) { $height -= $list.Controls[$list.Controls.Count - 1].Margin.Bottom }
+        $script:StickyForm.Tag.Viewport.ContentHeight = $height
+    } finally { $list.ResumeLayout() }
+}
+
+function Set-StickyEnabled {
+    param([bool]$Enabled)
+    $script:Config.Preferences.StickyNote.Enabled = $Enabled
+    if ($script:StickyTrayItem) { $script:StickyTrayItem.Checked = $Enabled }
+    if (-not $Enabled -and $script:StickyForm -and -not $script:StickyForm.IsDisposed) { $script:StickyForm.Hide() }
+    elseif ($Enabled -and $script:MainForm -and -not $script:MainForm.Visible) { Show-StickyNote }
 }
 
 function Show-StickyNote {
@@ -5596,9 +5923,9 @@ function Show-StickyNote {
     if ($null -eq $script:StickyForm -or $script:StickyForm.IsDisposed) {
         $note = $script:Config.Preferences.StickyNote
         $sticky = New-Object MealStickyForm
-        $sticky.Text = '饭点便利贴'
+        $sticky.Text = '便利贴'
         $sticky.ShowInTaskbar = $false
-        $sticky.TopMost = $true
+        $sticky.TopMost = [bool]$note.TopMost
         $sticky.MinimumSize = New-Object System.Drawing.Size(220, 180)
         $sticky.Size = New-Object System.Drawing.Size([int]$note.Width, [int]$note.Height)
         $sticky.StartPosition = 'Manual'
@@ -5608,90 +5935,84 @@ function Show-StickyNote {
             $saved = New-Object System.Drawing.Rectangle([int]$note.X, [int]$note.Y, $sticky.Width, $sticky.Height)
             foreach ($screen in [System.Windows.Forms.Screen]::AllScreens) {
                 $intersection = [System.Drawing.Rectangle]::Intersect($saved, $screen.WorkingArea)
-                if ($intersection.Width -ge 100 -and $intersection.Height -ge 80) {
-                    $point = New-Object System.Drawing.Point([int]$note.X, [int]$note.Y)
-                    break
-                }
+                if ($intersection.Width -ge 100 -and $intersection.Height -ge 80) { $point = New-Object System.Drawing.Point([int]$note.X, [int]$note.Y); break }
             }
         }
         $sticky.Location = $point
-
         $heading = New-Object System.Windows.Forms.Label
-        $heading.Text = '✦ 饭点便利贴'
+        $heading.Text = '✦ 便利贴'
         $heading.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 12, [System.Drawing.FontStyle]::Bold)
         $heading.ForeColor = [System.Drawing.Color]::FromArgb(89, 61, 109)
         $heading.BackColor = [System.Drawing.Color]::Transparent
-        $heading.Location = New-Object System.Drawing.Point(16, 12)
-        $heading.Size = New-Object System.Drawing.Size(160, 30)
+        $heading.Location = New-Object System.Drawing.Point(16, 11)
+        $heading.Size = New-Object System.Drawing.Size(92, 30)
+        $heading.TextAlign = 'MiddleLeft'
         $heading.Cursor = [System.Windows.Forms.Cursors]::SizeAll
         $heading.Add_MouseDown({ param($sender, $e) if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { $sender.FindForm().BeginDrag() } })
         $sticky.Controls.Add($heading)
-
-        $open = New-Object System.Windows.Forms.Button
-        $open.Text = '打开'
-        $open.Size = New-Object System.Drawing.Size(58, 27)
-        $open.Location = New-Object System.Drawing.Point(($sticky.ClientSize.Width - 74), 12)
+        $tip = New-Object System.Windows.Forms.ToolTip
+        $cloud = New-Object StickyCloudButton
+        $cloud.Size = New-Object System.Drawing.Size(30, 30)
+        $cloud.Location = New-Object System.Drawing.Point(108, 11)
+        $cloud.Pinned = [bool]$note.TopMost
+        $tip.SetToolTip($cloud, '云朵：切换窗口置顶')
+        $cloud.Add_Click({ param($sender, $e)
+            $sender.Pinned = -not $sender.Pinned
+            $script:Config.Preferences.StickyNote.TopMost = [bool]$sender.Pinned
+            $sender.FindForm().TopMost = [bool]$sender.Pinned
+            if (-not $sender.Pinned) { $sender.FindForm().SendToBack() }
+            $sender.Invalidate()
+            Save-Config
+        })
+        $sticky.Controls.Add($cloud)
+        $add = New-Object System.Windows.Forms.Label
+        $add.Text = '+'
+        $add.TextAlign = 'MiddleCenter'
+        $add.Font = New-Object System.Drawing.Font('Segoe UI', 19)
+        $add.ForeColor = [System.Drawing.Color]::FromArgb(125, 76, 133)
+        $add.BackColor = [System.Drawing.Color]::Transparent
+        $add.Cursor = [System.Windows.Forms.Cursors]::Hand
+        $add.Size = New-Object System.Drawing.Size(31, 33)
+        $add.Location = New-Object System.Drawing.Point(($sticky.ClientSize.Width - 81), 4)
+        $add.Anchor = 'Top, Right'
+        $tip.SetToolTip($add, '新增事项')
+        $add.Add_Click({ Show-StickyItemDialog })
+        $sticky.Controls.Add($add)
+        $open = New-Object System.Windows.Forms.PictureBox
+        $open.Size = New-Object System.Drawing.Size(30, 30)
+        $open.Location = New-Object System.Drawing.Point(($sticky.ClientSize.Width - 43), 11)
         $open.Anchor = 'Top, Right'
-        $open.FlatStyle = 'Flat'
-        $open.FlatAppearance.BorderSize = 0
-        $open.BackColor = [System.Drawing.Color]::FromArgb(255, 255, 240)
-        $open.ForeColor = [System.Drawing.Color]::FromArgb(89, 61, 109)
+        $open.BackColor = [System.Drawing.Color]::Transparent
+        $open.SizeMode = 'Zoom'
+        $open.Cursor = [System.Windows.Forms.Cursors]::Hand
+        $iconPath = Join-Path $script:BaseDir 'assets\icons\sticky-open-small.png'
+        if (Test-Path -LiteralPath $iconPath) { $open.Image = [System.Drawing.Image]::FromFile($iconPath) }
+        $tip.SetToolTip($open, '打开主界面')
         $open.Add_Click({ Show-MainWindow })
         $sticky.Controls.Add($open)
-
-        $reminder = New-Object System.Windows.Forms.Label
-        $reminder.Location = New-Object System.Drawing.Point(16, 49)
-        $reminder.Size = New-Object System.Drawing.Size(($sticky.ClientSize.Width - 32), 38)
-        $reminder.Anchor = 'Top, Left, Right'
-        $reminder.BackColor = [System.Drawing.Color]::Transparent
-        $reminder.ForeColor = [System.Drawing.Color]::FromArgb(98, 67, 100)
-        $reminder.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
-        $sticky.Controls.Add($reminder)
-        $script:StickyReminderLabel = $reminder
-
-        $editor = New-Object System.Windows.Forms.TextBox
-        $editor.Multiline = $true
-        $editor.ScrollBars = 'Vertical'
-        $editor.BorderStyle = 'FixedSingle'
-        $editor.BackColor = [System.Drawing.Color]::FromArgb(255, 251, 235)
-        $editor.ForeColor = [System.Drawing.Color]::FromArgb(76, 58, 85)
-        $editor.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10)
-        $editor.Location = New-Object System.Drawing.Point(16, 90)
-        $editor.Size = New-Object System.Drawing.Size(($sticky.ClientSize.Width - 32), ($sticky.ClientSize.Height - 118))
-        $editor.Anchor = 'Top, Bottom, Left, Right'
-        $editor.Text = [string]$note.Text
-        $editor.Add_TextChanged({ param($sender, $e)
-            $script:Config.Preferences.StickyNote.Text = $sender.Text
-            $script:StickySaveTimer.Stop()
-            $script:StickySaveTimer.Start()
-        })
-        $sticky.Controls.Add($editor)
-
-        $hint = New-Object System.Windows.Forms.Label
-        $hint.Text = '拖动标题移动 · 拖动边缘缩放 · 文字自动保存'
-        $hint.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 8)
-        $hint.ForeColor = [System.Drawing.Color]::FromArgb(109, 81, 110)
-        $hint.BackColor = [System.Drawing.Color]::Transparent
-        $hint.Location = New-Object System.Drawing.Point(16, ($sticky.ClientSize.Height - 24))
-        $hint.Size = New-Object System.Drawing.Size(($sticky.ClientSize.Width - 32), 18)
-        $hint.Anchor = 'Bottom, Left, Right'
-        $sticky.Controls.Add($hint)
-
-        $script:StickySaveTimer = New-Object System.Windows.Forms.Timer
-        $script:StickySaveTimer.Interval = 800
-        $script:StickySaveTimer.Add_Tick({ $script:StickySaveTimer.Stop(); Save-Config })
+        $viewport = New-Object StickyTaskViewport
+        $viewport.Location = New-Object System.Drawing.Point(14, 53)
+        $viewport.Size = New-Object System.Drawing.Size(($sticky.ClientSize.Width - 28), ($sticky.ClientSize.Height - 66))
+        $viewport.Anchor = 'Top, Bottom, Left, Right'
+        $sticky.Controls.Add($viewport)
+        $list = $viewport.Content
+        $sticky.Tag = [pscustomobject]@{ List = $list; Viewport = $viewport; Tooltip = $tip; Open = $open }
         $sticky.Add_ResizeEnd({ param($sender, $e)
+            $widthChanged = $sender.Width -ne [int]$script:Config.Preferences.StickyNote.Width
             $script:Config.Preferences.StickyNote.X = $sender.Left
             $script:Config.Preferences.StickyNote.Y = $sender.Top
             $script:Config.Preferences.StickyNote.Width = $sender.Width
             $script:Config.Preferences.StickyNote.Height = $sender.Height
+            if ($widthChanged) { Resize-StickyList }
             Save-Config
         })
         $script:StickyForm = $sticky
+        Update-StickyList
     }
-    Update-StickyReminder
     $script:StickyForm.Show()
+    $script:StickyForm.BringToFront()
 }
+
 
 function Show-SettingsDialog {
     param([System.Windows.Forms.Form]$OwnerForm)
@@ -6136,7 +6457,7 @@ function Show-SettingsDialog {
     $dialog.Controls.Add($error)
 
     $stickyEnabled = New-Object System.Windows.Forms.CheckBox
-    $stickyEnabled.Text = '关闭主窗口后显示悬浮便利贴'
+    $stickyEnabled.Text = '启用便利贴（关闭主窗口后显示）'
     $stickyEnabled.AutoSize = $true
     $stickyEnabled.Location = New-Object System.Drawing.Point(28, 488)
     $stickyEnabled.BackColor = $script:Colors.Surface
@@ -6181,8 +6502,7 @@ function Show-SettingsDialog {
         $script:Config.Preferences.Theme = $themeMode
         $script:Config.Preferences.SoundEnabled = [bool]$soundEnabled.Checked
         $script:Config.Preferences.StrongPopup = [bool]$strongPopup.Checked
-        $script:Config.Preferences.StickyNote.Enabled = [bool]$stickyEnabled.Checked
-        if (-not $stickyEnabled.Checked -and $script:StickyForm -and -not $script:StickyForm.IsDisposed) { $script:StickyForm.Hide() }
+        Set-StickyEnabled -Enabled ([bool]$stickyEnabled.Checked)
         $script:Config.Preferences.FocusDoNotDisturb.Enabled = [bool]$focusDnd.Checked
         $script:Config.Preferences.FocusDoNotDisturb.IdleSeconds = 60
         $script:Config.Preferences.FocusDoNotDisturb.MaxDelayMinutes = [int]$dialog.Tag.FocusDelayMinutes
@@ -6987,6 +7307,7 @@ function Build-MainForm {
             $script:TrayIcon.Icon = Get-AppIcon
             $script:TrayIcon.Text = Get-ThemeWindowTitle -Theme $script:Config.Preferences.Theme
             $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
+            $trayMenu.Name = 'TrayMenu'
 
             $miNextReminder = $trayMenu.Items.Add((Get-NextReminderInfo))
             $miNextReminder.Name = 'NextReminder'
@@ -6998,9 +7319,13 @@ function Build-MainForm {
             $miCustom = $trayMenu.Items.Add('自定义提醒')
             $miWorkSchedule = $trayMenu.Items.Add('工作制')
             $miSettings = $trayMenu.Items.Add('设置')
+            $miSticky = $trayMenu.Items.Add('启用便利贴')
+            $miSticky.CheckOnClick = $false
+            $miSticky.Checked = [bool]$script:Config.Preferences.StickyNote.Enabled
             [void]$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
             $miExit = $trayMenu.Items.Add('退出')
             Apply-AppMenuTheme -Menu $trayMenu
+            $trayMenu.ShowCheckMargin = $true
 
             $miShow.Add_Click({
                 Show-MainWindow
@@ -7022,6 +7347,10 @@ function Build-MainForm {
                 Show-MainWindow
                 Show-SettingsDialog -OwnerForm $script:MainForm
             })
+            $miSticky.Add_Click({
+                Set-StickyEnabled -Enabled (-not [bool]$script:Config.Preferences.StickyNote.Enabled)
+                Save-Config
+            })
             $miExit.Add_Click({
                 $script:ShouldExit = $true
                 $script:TrayIcon.Visible = $false
@@ -7035,13 +7364,17 @@ function Build-MainForm {
             $script:TrayIcon.ContextMenuStrip = $trayMenu
             $script:TrayPauseTodayItem = $miPauseToday
             $script:TrayNextReminderItem = $miNextReminder
+            $script:StickyTrayItem = $miSticky
             $trayMenu.Add_Opening({
+                param($sender, $e)
                 if ($script:TrayNextReminderItem) {
                     $script:TrayNextReminderItem.Text = Get-NextReminderInfo
                 }
                 if ($script:TrayPauseTodayItem) {
                     $script:TrayPauseTodayItem.Text = if (Test-TodayPauseActive) { '恢复今日提醒' } else { '今日暂停提醒' }
                 }
+                if ($script:StickyTrayItem) { $script:StickyTrayItem.Checked = [bool]$script:Config.Preferences.StickyNote.Enabled }
+                Update-AppMenuWidths -Menu $sender
             })
             $script:TrayIcon.Visible = $true
             $script:TrayIcon.Add_MouseClick({
@@ -7060,7 +7393,9 @@ function Build-MainForm {
         Enable-WindowGlass -Form $sender
         Start-FormFadeIn -Form $sender -TargetOpacity 0.98
         $sender.Show()
+        $sender.BringToFront()
         $sender.Activate()
+        [void][MealStickyForm]::SetForegroundWindow($sender.Handle)
     })
 
     $reminderTimer = New-Object System.Windows.Forms.Timer
@@ -7068,7 +7403,6 @@ function Build-MainForm {
     $reminderTimer.Add_Tick({ Check-Reminders })
     $reminderTimer.Add_Tick({ Update-MainStatus })
     $reminderTimer.Add_Tick({ Update-TrayStats })
-    $reminderTimer.Add_Tick({ Update-StickyReminder })
 
     $clockTimer = New-Object System.Windows.Forms.Timer
     $clockTimer.Interval = 1000
@@ -7097,7 +7431,6 @@ function Build-MainForm {
 
     $form.Add_FormClosed({
         param($sender, $e)
-        if ($script:StickySaveTimer) { $script:StickySaveTimer.Stop(); Save-Config; $script:StickySaveTimer.Dispose() }
         if ($script:StickyForm -and -not $script:StickyForm.IsDisposed) { $script:StickyForm.Dispose() }
         $sender.Tag.ReminderTimer.Stop()
         $sender.Tag.ClockTimer.Stop()
@@ -7108,6 +7441,7 @@ function Build-MainForm {
             $script:TrayIcon = $null
             $script:TrayPauseTodayItem = $null
             $script:TrayNextReminderItem = $null
+            $script:StickyTrayItem = $null
         }
     })
 
